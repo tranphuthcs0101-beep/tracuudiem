@@ -7,6 +7,7 @@ import re
 import io
 import html
 import json
+import base64
 import urllib.request
 import urllib.error
 from urllib.parse import quote
@@ -97,6 +98,35 @@ def github_excel_files():
         and item.get("name", "").lower().endswith(".xlsx")
         and not item.get("name", "").startswith(("~$", "ket_qua_"))
     )
+
+
+def upload_excel_to_github(filename, file_bytes):
+    """Tải hoặc cập nhật file Excel lên đúng nhánh GitHub qua Contents API."""
+    config = github_settings()
+    if not config:
+        raise RuntimeError("Chưa cấu hình GITHUB_TOKEN trong Streamlit Secrets.")
+
+    safe_name = os.path.basename(filename).strip()
+    if safe_name != filename.strip() or not safe_name.lower().endswith(".xlsx") or safe_name.startswith("~$"):
+        raise RuntimeError("Tên file không hợp lệ.")
+
+    relative_path = f"{config['directory']}/{safe_name}" if config["directory"] else safe_name
+    payload = {
+        "message": f"Upload/update {safe_name} via Streamlit admin",
+        "content": base64.b64encode(file_bytes).decode("ascii"),
+        "branch": config["branch"],
+    }
+
+    # Nếu file đã tồn tại trên GitHub thì cần kèm sha để ghi đè
+    try:
+        current = github_request("GET", relative_path)
+        if isinstance(current, dict) and current.get("sha"):
+            payload["sha"] = current["sha"]
+    except RuntimeError as exc:
+        if "404" not in str(exc):
+            raise
+
+    github_request("PUT", relative_path, payload)
 
 
 def delete_excel_from_github(filename):
@@ -752,8 +782,10 @@ with st.sidebar:
                         continue
 
                     try:
+                        file_bytes = bytes(up_file.getbuffer())
+                        upload_excel_to_github(safe_name, file_bytes)
                         with open(target_path, "wb") as f:
-                            f.write(up_file.getbuffer())
+                            f.write(file_bytes)
                         saved_count += 1
                     except Exception as e:
                         upload_errors.append(f"{safe_name}: {e}")
@@ -763,7 +795,7 @@ with st.sidebar:
 
                 if saved_count > 0:
                     st.cache_data.clear()
-                    st.toast(f"Đã tải lên {saved_count} file Excel!", icon="✅")
+                    st.toast(f"Đã tải lên {saved_count} file Excel lên GitHub!", icon="✅")
                     st.rerun()
 
         st.markdown("---")
