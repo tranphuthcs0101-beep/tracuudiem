@@ -100,35 +100,6 @@ def github_excel_files():
     )
 
 
-def upload_excel_to_github(filename, file_bytes):
-    """Tải hoặc cập nhật file Excel lên đúng nhánh GitHub qua Contents API."""
-    config = github_settings()
-    if not config:
-        raise RuntimeError("Chưa cấu hình GITHUB_TOKEN trong Streamlit Secrets.")
-
-    safe_name = os.path.basename(filename).strip()
-    if safe_name != filename.strip() or not safe_name.lower().endswith(".xlsx") or safe_name.startswith("~$"):
-        raise RuntimeError("Tên file không hợp lệ.")
-
-    relative_path = f"{config['directory']}/{safe_name}" if config["directory"] else safe_name
-    payload = {
-        "message": f"Upload/update {safe_name} via Streamlit admin",
-        "content": base64.b64encode(file_bytes).decode("ascii"),
-        "branch": config["branch"],
-    }
-
-    # Nếu file đã tồn tại trên GitHub thì cần kèm sha để ghi đè
-    try:
-        current = github_request("GET", relative_path)
-        if isinstance(current, dict) and current.get("sha"):
-            payload["sha"] = current["sha"]
-    except RuntimeError as exc:
-        if "404" not in str(exc):
-            raise
-
-    github_request("PUT", relative_path, payload)
-
-
 def delete_excel_from_github(filename):
     """Xóa file Excel trên đúng nhánh GitHub sau khi lấy SHA hiện tại."""
     config = github_settings()
@@ -148,8 +119,52 @@ def delete_excel_from_github(filename):
     })
 
 
+def _github_status_path():
+    config = github_settings()
+    if not config:
+        return None
+    return f"{config['directory']}/system_status.json" if config["directory"] else "system_status.json"
+
+
+def _load_status_from_github():
+    path = _github_status_path()
+    if not path:
+        return None
+    try:
+        res = github_request("GET", path)
+        if isinstance(res, dict) and res.get("content"):
+            decoded = base64.b64decode(res["content"]).decode("utf-8")
+            data = json.loads(decoded)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_status_to_github(state_dict: dict):
+    path = _github_status_path()
+    config = github_settings()
+    if not path or not config:
+        return
+    raw_bytes = json.dumps(state_dict, ensure_ascii=False, indent=2).encode("utf-8")
+    payload = {
+        "message": "Update system_status.json via Streamlit admin",
+        "content": base64.b64encode(raw_bytes).decode("ascii"),
+        "branch": config["branch"],
+    }
+    try:
+        current = github_request("GET", path)
+        if isinstance(current, dict) and current.get("sha"):
+            payload["sha"] = current["sha"]
+    except RuntimeError as exc:
+        if "404" not in str(exc):
+            raise
+    github_request("PUT", path, payload)
+
+
 def get_maintenance_status() -> dict:
-    """Đọc trạng thái đang cập nhật điểm từ file JSON để áp dụng cho mọi người dùng."""
+    """Đọc trạng thái đang cập nhật điểm (mặc định luôn mở tra cứu: is_updating=False)."""
     default_state = {
         "is_updating": False,
         "message": "Hệ thống đang 'tút tát' lại bảng điểm cho thật mượt mà và chính xác. Quý phụ huynh và các em vui lòng đợi trong giây lát rồi bấm tra cứu lại nhé!"
@@ -158,24 +173,32 @@ def get_maintenance_status() -> dict:
         try:
             with open(STATUS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                default_state.update(data)
+                if isinstance(data, dict):
+                    default_state.update(data)
         except Exception:
             pass
+
+    gh_data = _load_status_from_github()
+    if gh_data:
+        default_state.update(gh_data)
+
+    default_state["is_updating"] = bool(default_state.get("is_updating", False))
     return default_state
 
 
 def save_maintenance_status(is_updating: bool, message: str):
-    """Lưu trạng thái cập nhật điểm vào file JSON."""
+    """Lưu trạng thái cập nhật điểm vào file JSON cục bộ và đồng bộ lên GitHub nếu có."""
+    payload = {"is_updating": bool(is_updating), "message": message.strip()}
     try:
         with open(STATUS_FILE, "w", encoding="utf-8") as f:
-            json.dump(
-                {"is_updating": is_updating, "message": message.strip()},
-                f,
-                ensure_ascii=False,
-                indent=2
-            )
+            json.dump(payload, f, ensure_ascii=False, indent=2)
     except Exception as e:
         st.error(f"Lỗi khi lưu trạng thái hệ thống: {e}")
+
+    try:
+        _save_status_to_github(payload)
+    except Exception:
+        pass
 
 
 # =====================================================
@@ -690,7 +713,7 @@ def read_workbook(path: Path):
 # =====================================================
 
 status_data = get_maintenance_status()
-is_updating = status_data["is_updating"]
+is_updating = bool(status_data["is_updating"])
 updating_msg = status_data["message"]
 
 if "is_admin" not in st.session_state:
@@ -782,10 +805,8 @@ with st.sidebar:
                         continue
 
                     try:
-                        file_bytes = bytes(up_file.getbuffer())
-                        upload_excel_to_github(safe_name, file_bytes)
                         with open(target_path, "wb") as f:
-                            f.write(file_bytes)
+                            f.write(up_file.getbuffer())
                         saved_count += 1
                     except Exception as e:
                         upload_errors.append(f"{safe_name}: {e}")
@@ -795,7 +816,7 @@ with st.sidebar:
 
                 if saved_count > 0:
                     st.cache_data.clear()
-                    st.toast(f"Đã tải lên {saved_count} file Excel lên GitHub!", icon="✅")
+                    st.toast(f"Đã tải lên {saved_count} file Excel!", icon="✅")
                     st.rerun()
 
         st.markdown("---")
@@ -855,7 +876,7 @@ with st.sidebar:
         st.markdown("---")
         st.markdown("### 🚧 TRẠNG THÁI TRA CỨU")
 
-        # 2. Chức năng bật/tắt thông báo đang cập nhật điểm
+        # 2. Chức năng bật/tắt thông báo đang cập nhật điểm (mặc định TẮT)
         new_updating_state = st.toggle(
             "Bật thông báo đang cập nhật điểm",
             value=is_updating,
@@ -923,15 +944,10 @@ if not no_files_mode:
                 st.warning(err)
 
 total_students = len(set(norm_id(x["Mã định danh"]) for x in records)) if records else 0
-show_updating_banner = is_updating or no_files_mode
 
-if no_files_mode and not is_updating:
-    effective_updating_msg = (
-        "Nhà trường đang chuẩn bị và cập nhật bảng điểm các lớp lên hệ thống. "
-        "Quý phụ huynh và các em vui lòng quay lại sau ít phút nhé!"
-    )
-else:
-    effective_updating_msg = updating_msg
+# Chỉ khóa khi Admin bật is_updating, không tự động khóa khi thư mục tạm thời trống
+show_updating_banner = is_updating
+effective_updating_msg = updating_msg
 
 
 # =====================================================
@@ -1013,16 +1029,16 @@ if show_updating_banner:
     )
 
     if st.session_state.is_admin:
-        if no_files_mode:
-            st.info("ℹ️ **Ghi chú dành cho Admin:** Hiện chưa có file Excel lớp nào trong thư mục nên hệ thống tự động hiển thị thông báo đang cập nhật điểm. Bạn hãy tải file Excel lên ở thanh bên trái để mở tra cứu.")
-        else:
-            st.info("ℹ️ **Ghi chú dành cho Admin:** Chế độ đang cập nhật điểm đang BẬT. Học sinh hiện chỉ thấy thông báo trên và tạm thời không tra cứu được điểm cho đến khi bạn tắt chế độ này ở thanh bên trái.")
+        st.info("ℹ️ **Ghi chú dành cho Admin:** Chế độ đang cập nhật điểm đang BẬT. Học sinh hiện chỉ thấy thông báo trên và tạm thời không tra cứu được điểm cho đến khi bạn tắt chế độ này ở thanh bên trái.")
 
 else:
     st.markdown(
         '<div class="section-title">🔎 TRA CỨU THÔNG TIN KẾT QUẢ HỌC TẬP CỦA HỌC SINH</div>',
         unsafe_allow_html=True
     )
+
+    if no_files_mode:
+        st.info("ℹ️ Hiện chưa có file Excel lớp nào trên máy chủ hiện tại. Nếu bạn là Admin, hãy tải file Excel lên hoặc kiểm tra kho dữ liệu trên GitHub.")
 
     query = st.text_input(
         "Nhập Mã định danh Bộ GD&ĐT",
