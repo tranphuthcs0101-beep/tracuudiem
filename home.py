@@ -904,13 +904,13 @@ with st.sidebar:
                     for err in delete_errors:
                         st.error(err)
                     if deleted_count:
-                        st.success(f"Đã xóa {deleted_count} file khỏi hệ thống thành công. GitHub sẽ lưu một commit xóa file.")
+                        st.success(f"Đã xóa {deleted_count} file khỏi hệ thống thành công. hệ thống sẽ lưu một commit xóa file.")
                     if not delete_errors:
                         st.session_state.pop("admin_excel_delete_select", None)
                         st.session_state.pop("admin_confirm_delete", None)
                         st.rerun()
         else:
-            st.caption("Không có file Excel lớp nào trong thư mục GitHub đã cấu hình.")
+            st.caption("Không có file Excel lớp nào trong thư mục hệ thống đã cấu hình.")
 
         st.markdown("---")
         st.markdown("### 🚧 TRẠNG THÁI TRA CỨU")
